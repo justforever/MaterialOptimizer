@@ -58,6 +58,10 @@
         .summary-table th { background: var(--primary); color: white; padding: 12px; text-align: left; }
         .summary-table td { padding: 12px; border-bottom: 1px solid #e2e8f0; }
 
+        .toolbar { display: flex; justify-content: flex-end; margin: -8px 0 5px; }
+        .btn-export { width: auto; margin: 0; padding: 9px 18px; font-size: 14px; background: #0f766e; }
+        .btn-export:hover { background: #115e59; }
+
         .bin-item { margin-top: 15px; border: 1px solid #e2e8f0; padding: 15px; border-radius: 10px; background: #fff; }
         .bin-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
         .bin-meta { font-size: 0.85em; color: #64748b; margin-top: 8px; }
@@ -122,6 +126,10 @@
             <div class="stat-card">💗 不定尺餘料<span class="stat-value" id="statWasteVar">0 m</span></div>
         </div>
 
+        <div class="toolbar">
+            <button type="button" id="exportBtn" class="btn-export" onclick="exportExcel()">📥 匯出 Excel</button>
+        </div>
+
         <div id="binsList"></div>
 
         <h3 style="margin-top:40px; border-left: 5px solid var(--primary); padding-left: 10px;">📋 採購清單統計</h3>
@@ -141,6 +149,7 @@
 </div>
 
 <script src="solver.js"></script>
+<script src="xlsx.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

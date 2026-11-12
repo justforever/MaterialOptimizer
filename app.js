@@ -2,6 +2,9 @@
    UI 綁定層：輸入解析、驗證、結果渲染。
    演算法在 solver.js（全域 CuttingStock）。
    ============================================================ */
+/** 最近一次運算的結果與參數，供「匯出 Excel」使用 */
+var lastExport = null;
+
 function toggleCostInputs() {
     var isEnabled = document.getElementById('enableCost').checked;
     document.querySelectorAll('.price-input').forEach(function (input) {
@@ -91,9 +94,14 @@ function calculate() {
             showMessages(messages);
 
             if (result.bins.length === 0) {
+                lastExport = null;
                 document.getElementById('resultsArea').style.display = 'none';
                 return;
             }
+            lastExport = {
+                result: result, isCostEnabled: isCostEnabled, kerf: kerf,
+                pFixed: pFixed, pVar: pVar
+            };
             render(result, isCostEnabled, kerf);
         } catch (err) {
             showMessages(messages.concat([{ type: 'error', text: '運算失敗：' + err.message }]));
@@ -218,4 +226,138 @@ function render(result, isCostEnabled, kerf) {
         row.insertCell(3).textContent = fmt(s.waste);
         row.insertCell(4).textContent = fmt(s.maxWaste);
     });
+}
+
+/* ============================================================
+   匯出 Excel：把最近一次的分配結果輸出成 .xlsx
+   工作表：摘要 / 分配結果（每支母材一列）/ 逐件明細 / 採購清單
+   ============================================================ */
+function r3(n) { return Math.round(n * 1000) / 1000; }   // 公釐精度，去除浮點雜訊
+function sum(arr) { return arr.reduce(function (a, b) { return a + b; }, 0); }
+
+function buildExportSheets(e) {
+    var bins = e.result.bins, cost = e.isCostEnabled;
+    var H = function (t) { return { v: t, s: 'header' }; };
+    var N = function (n) { return { v: r3(n), s: 'n3' }; };
+    var money = function (n) { return { v: Math.round(n * 100) / 100, s: 'money' }; };
+    var catOf = function (b) { return b.isFixed ? '定尺' : '不定尺'; };
+
+    var used = function (b) { return sum(b.items); };
+    var totalDemand = sum(bins.map(used));
+    var totalStock = sum(bins.map(function (b) { return b.size; }));
+    var wasteOf = function (fixed) {
+        return sum(bins.filter(function (b) { return b.isFixed === fixed; }).map(function (b) { return b.waste; }));
+    };
+    var countFixed = bins.filter(function (b) { return b.isFixed; }).length;
+
+    // ---- 摘要 ----
+    var summary = [[H('項目'), H('數值')]];
+    var add = function (label, value) { summary.push([{ v: label, s: 'bold' }, value]); };
+    add('匯出時間', new Date().toLocaleString('zh-TW', { hour12: false }));
+    add('求解方式', e.result.exact ? '最佳解（窮舉所有裁切組合）' : '啟發式（近似最佳解）');
+    add('最佳化目標', cost ? '最低總成本' : '最省料');
+    add('鋸路 (m)', N(e.kerf));
+    if (cost) {
+        add('定尺每米單價 ($)', money(e.pFixed));
+        add('不定尺每米單價 ($)', money(e.pVar));
+    }
+    add('需求件數', { v: sum(bins.map(function (b) { return b.items.length; })), s: 'int' });
+    add('使用母材支數', { v: bins.length, s: 'int' });
+    add('　其中定尺 (支)', { v: countFixed, s: 'int' });
+    add('　其中不定尺 (支)', { v: bins.length - countFixed, s: 'int' });
+    add('需求總長度 (m)', N(totalDemand));
+    add('母材總長度 (m)', N(totalStock));
+    add('材料利用率', { v: totalStock > 0 ? totalDemand / totalStock : 0, s: 'pct' });
+    add('鋸路合計 (m)', N(sum(bins.map(function (b) { return b.kerfTotal; }))));
+    add('總餘料 (m)', N(sum(bins.map(function (b) { return b.waste; }))));
+    add('　定尺餘料 (m)', N(wasteOf(true)));
+    add('　不定尺餘料 (m)', N(wasteOf(false)));
+    if (cost) add('預估總成本 ($)', money(sum(bins.map(function (b) { return b.cost; }))));
+    if (e.result.unfittable.length) add('超過最大規格、無法裁切 (m)', e.result.unfittable.join(', '));
+
+    // ---- 分配結果：每支母材一列 ----
+    var head = ['編號', '母材規格 (m)', '類別', '件數', '裁切內容 (m)', '實裝長度 (m)', '鋸路合計 (m)', '餘料 (m)', '利用率'];
+    if (cost) head.push('成本 ($)');
+    var alloc = [head.map(H)];
+    bins.forEach(function (b, i) {
+        var row = [
+            { v: i + 1, s: 'int' }, N(b.size), catOf(b), { v: b.items.length, s: 'int' },
+            b.items.map(function (x) { return r3(x); }).join(' + '),
+            N(used(b)), N(b.kerfTotal), N(b.waste), { v: used(b) / b.size, s: 'pct' }
+        ];
+        if (cost) row.push(money(b.cost));
+        alloc.push(row);
+    });
+    var totalRow = [{ v: '合計', s: 'bold' }, { v: r3(totalStock), s: 'boldN3' }, null,
+        { v: sum(bins.map(function (b) { return b.items.length; })), s: 'boldInt' }, null,
+        { v: r3(totalDemand), s: 'boldN3' },
+        { v: r3(sum(bins.map(function (b) { return b.kerfTotal; }))), s: 'boldN3' },
+        { v: r3(sum(bins.map(function (b) { return b.waste; }))), s: 'boldN3' }, null];
+    if (cost) totalRow.push({ v: Math.round(sum(bins.map(function (b) { return b.cost; })) * 100) / 100, s: 'boldMoney' });
+    alloc.push(totalRow);
+
+    // ---- 逐件明細：每一件裁切一列（方便師傅對照下料）----
+    var detail = [['母材編號', '母材規格 (m)', '類別', '第幾刀', '裁切長度 (m)'].map(H)];
+    bins.forEach(function (b, i) {
+        b.items.forEach(function (it, k) {
+            detail.push([{ v: i + 1, s: 'int' }, N(b.size), catOf(b), { v: k + 1, s: 'int' }, N(it)]);
+        });
+    });
+
+    // ---- 採購清單：依規格 + 類別彙總 ----
+    var stats = {}, order = [];
+    bins.forEach(function (b) {
+        var key = r3(b.size) + '|' + catOf(b);
+        if (!stats[key]) { stats[key] = { size: b.size, cat: catOf(b), count: 0, waste: 0, maxWaste: 0, cost: 0 }; order.push(key); }
+        var s = stats[key];
+        s.count++; s.waste += b.waste; s.cost += b.cost;
+        if (b.waste > s.maxWaste) s.maxWaste = b.waste;
+    });
+    order.sort(function (a, b) { return stats[a].size - stats[b].size || (stats[a].cat < stats[b].cat ? -1 : 1); });
+    var purchaseHead = ['材料規格 (m)', '類別', '需要支數', '餘料合計 (m)', '最長單支餘料 (m)'];
+    if (cost) purchaseHead.push('成本小計 ($)');
+    var purchase = [purchaseHead.map(H)];
+    order.forEach(function (k) {
+        var s = stats[k];
+        var row = [N(s.size), s.cat, { v: s.count, s: 'int' }, N(s.waste), N(s.maxWaste)];
+        if (cost) row.push(money(s.cost));
+        purchase.push(row);
+    });
+    var pTotal = [{ v: '合計', s: 'bold' }, null,
+        { v: bins.length, s: 'boldInt' },
+        { v: r3(sum(order.map(function (k) { return stats[k].waste; }))), s: 'boldN3' }, null];
+    if (cost) pTotal.push({ v: Math.round(sum(order.map(function (k) { return stats[k].cost; })) * 100) / 100, s: 'boldMoney' });
+    purchase.push(pTotal);
+
+    return [
+        { name: '摘要', rows: summary, cols: [26, 34], freezeHeader: true },
+        { name: '分配結果', rows: alloc, cols: [8, 14, 9, 8, 52, 14, 14, 12, 10, 14], freezeHeader: true },
+        { name: '逐件明細', rows: detail, cols: [11, 14, 9, 9, 14], freezeHeader: true },
+        { name: '採購清單', rows: purchase, cols: [14, 9, 11, 14, 18, 14], freezeHeader: true }
+    ];
+}
+
+function exportExcel() {
+    if (!lastExport) {
+        showMessages([{ type: 'warn', text: '尚無可匯出的結果，請先執行最佳化運算。' }]);
+        return;
+    }
+    try {
+        var bytes = XlsxWriter.build(buildExportSheets(lastExport));
+        var blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        var d = new Date();
+        var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+        var name = '裁切分配結果_' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) +
+            '_' + pad(d.getHours()) + pad(d.getMinutes()) + '.xlsx';
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    } catch (err) {
+        showMessages([{ type: 'error', text: '匯出失敗：' + err.message }]);
+    }
 }
