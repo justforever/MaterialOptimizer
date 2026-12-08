@@ -12,6 +12,13 @@
 
    目標函數：總成本（未啟用單價時 price 一律為 1，等同最小化總用料
    長度，也就等同最小化廢料）；成本相同時取支數較少者。
+
+   接料（opts.allowSplice）：
+     超過最大規格的需求先拆成「整支段 + 尾段」，例如 6m 料做 8m → 6 + 2，
+     各段再當成一般需求參與排料（尾段可以和其他件共用同一支料）。
+     整支段的規格：每米單價最低者，同價取最長（接頭最少）。
+     尾段短於 opts.minSpliceSeg 時，由最後一支整支段讓出長度，
+     例如最短 0.5m、6.1m → 5.6 + 0.5，避免焊上一小截。
    ============================================================ */
 var CuttingStock = (function () {
   'use strict';
@@ -254,14 +261,34 @@ var CuttingStock = (function () {
     return bins;
   }
 
+  // ---- 接料：把超長需求 v 拆成整支段 + 尾段（整數公釐）----
+  function splitLength(v, full, minSeg) {
+    var n = Math.floor(v / full), r = v - n * full, segs = [];
+    for (var i = 0; i < n; i++) segs.push(full);
+    if (r === 0) return segs;
+    if (r < minSeg && n >= 1 && full + r - minSeg >= minSeg) {
+      segs[n - 1] = full + r - minSeg;   // 最後一支整支段讓出長度，尾段補到最短長度
+      segs.push(minSeg);
+    } else {
+      segs.push(r);
+    }
+    return segs;
+  }
+
   /**
    * @param {number[]} demands 需求長度 (m)
    * @param {{size:number, price:number, isFixed:boolean}[]} specs 原材規格
    * @param {number} kerf 鋸路 (m)
    * @param {boolean} isCostEnabled 是否以成本為目標（否則以最省料為目標）
-   * @returns {{bins:Array, unfittable:number[], exact:boolean}}
+   * @param {{allowSplice?:boolean, minSpliceSeg?:number}} [opts] 接料選項（minSpliceSeg 單位 m）
+   * @returns {{bins:Array, unfittable:number[], exact:boolean, splices:Array}}
+   *   bins[i].tags[j]：該件若是接料段則為 {splice, seg, of, demand}，否則為 null
+   *   splices[k]：{length, segments[], bins[]}，bins 為各段所在母材的編號（1 起算）
    */
-  function solve(demands, specs, kerf, isCostEnabled) {
+  function solve(demands, specs, kerf, isCostEnabled, opts) {
+    opts = opts || {};
+    var allowSplice = !!opts.allowSplice;
+    var minSeg = toInt(safeNum(opts.minSpliceSeg, 0, 0));
     var kerfInt = toInt(safeNum(kerf, 0, 0));
     var specsInt = specs
       .filter(function (s) { return safeNum(s.size, 0, 0) > 0; })
@@ -272,18 +299,35 @@ var CuttingStock = (function () {
       });
 
     if (specsInt.length === 0 || demands.length === 0) {
-      return { bins: [], unfittable: demands.slice(), exact: true };
+      return { bins: [], unfittable: demands.slice(), exact: true, splices: [] };
     }
 
     var maxSize = specsInt.reduce(function (m, s) { return Math.max(m, s.size); }, 0);
-    var items = [], unfittable = [];
+    // 接料的整支段規格：每米最便宜，同價取最長
+    var fullSpec = specsInt.reduce(function (best, s) {
+      return (!best || s.price < best.price || (s.price === best.price && s.size > best.size)) ? s : best;
+    }, null);
+
+    var items = [], unfittable = [], splices = [];
+    var origins = {};                      // 長度 → 待認領的來源標籤（null = 一般需求）
+    function addItem(v, tag) {
+      items.push(v);
+      (origins[v] || (origins[v] = [])).push(tag);
+    }
     demands.forEach(function (d) {
       var v = toInt(d);
       if (v <= 0) return;
-      if (v > maxSize) unfittable.push(d); else items.push(v);
+      if (v <= maxSize) { addItem(v, null); return; }
+      if (!allowSplice) { unfittable.push(d); return; }
+      var segs = splitLength(v, fullSpec.size, minSeg);
+      var k = splices.length;
+      splices.push({ length: toFloat(v), segments: segs.map(toFloat), bins: [] });
+      segs.forEach(function (sv, j) {
+        addItem(sv, { splice: k, seg: j + 1, of: segs.length, demand: toFloat(v) });
+      });
     });
 
-    if (items.length === 0) return { bins: [], unfittable: unfittable, exact: true };
+    if (items.length === 0) return { bins: [], unfittable: unfittable, exact: true, splices: [] };
 
     var bins = null, exact = false;
     if (items.length <= EXACT_THRESHOLD) {
@@ -307,29 +351,34 @@ var CuttingStock = (function () {
       throw new Error('內部錯誤：有 ' + (items.length - packed) + ' 件需求未被排入任何原材');
     }
 
-    var out = bins.map(function (b) {
+    // 同長度的件可互換，依序認領來源標籤即可還原「哪一件是接料段」
+    var out = bins.map(function (b, bi) {
       var used = b.items.reduce(function (a, c) { return a + c; }, 0);
       var kerfTotal = Math.max(0, b.items.length - 1) * kerfInt;
+      var tags = b.items.map(function (v) {
+        var t = origins[v].shift();
+        if (t) splices[t.splice].bins[t.seg - 1] = bi + 1;
+        return t;
+      });
       return {
         size: toFloat(b.size),
         isFixed: b.isFixed,
         cost: b.cost / SCALE,
         items: b.items.map(toFloat),
+        tags: tags,
         kerfTotal: toFloat(kerfTotal),
         waste: toFloat(b.size - used - kerfTotal)
       };
     });
-    return { bins: out, unfittable: unfittable, exact: exact };
+    return { bins: out, unfittable: unfittable, exact: exact, splices: splices };
   }
 
   return {
     solve: solve,
     safeNum: safeNum,
-    _internal: { exactSolve: exactSolve, greedySolve: greedySolve, localSearchImprove: localSearchImprove, bestFill: bestFill, toInt: toInt }
+    _internal: { splitLength: splitLength, exactSolve: exactSolve, greedySolve: greedySolve, localSearchImprove: localSearchImprove, bestFill: bestFill, toInt: toInt }
   };
 })();
-
-if (typeof module !== 'undefined' && module.exports) module.exports = CuttingStock;
 
 // Node.js（測試用）；瀏覽器直接使用全域的 CuttingStock
 if (typeof module !== 'undefined' && module.exports) module.exports = CuttingStock;
